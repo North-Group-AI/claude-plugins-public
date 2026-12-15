@@ -1,0 +1,28 @@
+{
+  "description": "north-group-verify: remember the repo state at session start, run the repo's check when Claude finishes with changes, and gate git push / gh pr create / git commit",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/verify_gate.py\" session-start", "timeout": 30 }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/verify_gate.py\" stop", "timeout": 900 }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/verify_gate.py\" pre-tool", "timeout": 900 }
+        ]
+      }
+    ]
+  }
+}

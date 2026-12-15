@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
+  "name": "north-group",
+  "description": "North Group's Claude Code plugins",
+  "owner": { "name": "North Group AI" },
+  "plugins": [
+    {
+      "name": "north-group-verify",
+      "description": "Claude proves each change works before it commits or opens a PR: runs the repo's check, the tests that cover the change, and uses the UI it touched.",
+      "source": "./plugins/north-group-verify",
+      "category": "development"
+    }
+  ]
+}

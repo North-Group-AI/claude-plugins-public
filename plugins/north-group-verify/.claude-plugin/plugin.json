@@ -1,0 +1,6 @@
+{
+  "name": "north-group-verify",
+  "version": "0.3.0",
+  "description": "Claude proves each change works before it commits or opens a PR: runs the repo's check, the tests that cover the change, and uses the UI it touched. Push and PR are blocked while the check fails: it is the pre-push check for working branches, and CI runs on PRs into main.",
+  "author": { "name": "North Group AI" }
+}
