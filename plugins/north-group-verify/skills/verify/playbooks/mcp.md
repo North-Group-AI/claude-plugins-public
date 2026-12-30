@@ -1,7 +1,7 @@
 # MCP server playbook
 
 1. **Start the server** the way VERIFY.md says (stdio command or local HTTP URL). Use local or test credentials only.
-2. **List the tools** with the MCP Inspector CLI and confirm the changed tool is there with the expected input schema:
+2. **List the tools** with the MCP Inspector command line and confirm the changed tool is there with the expected input schema:
    - stdio: `npx @modelcontextprotocol/inspector --cli <command> <args> --method tools/list`
    - HTTP: `npx @modelcontextprotocol/inspector --cli <url> --method tools/list`
 3. **Call each changed tool** with realistic input and check the answer is right, not just that it returned:

@@ -7,6 +7,6 @@
    - phone, about 390×844
 4. **Click through the flow the change affects**, not just the landing page: fill the form, submit it, see the result, go back. Try the obvious edge: empty input, a long value, an error from the server.
 5. **Watch for**: console errors, failed network requests, layout broken or overflowing at phone width, text cut off, loading states that never end, wrong numbers.
-6. **Take screenshots** of the changed screen at both sizes and mention them in the PR.
+6. **Take screenshots** of the changed screen at both sizes and mention them in the pull request.
 7. **Run the e2e suite** (`npm run e2e`, Playwright) if the change touches a flow it covers.
 8. Stop the dev server when done.

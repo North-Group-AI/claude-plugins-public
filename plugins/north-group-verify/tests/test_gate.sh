@@ -182,10 +182,59 @@ CWD="$Q" run pre-tool "$(CWD="$Q" BASH_IN 'git push')" >/dev/null
 [ "$(cat "$T/args")" = "$(printf '%s\n%s' "$Q" "$qcheck")" ] && ok_ "quoting: spaces and ' survive" || bad "quoting: spaces and ' survive" "$(cat "$T/args")"
 
 mkdir "$T/bin"; printf '#!/usr/bin/env bash\nshift; cd / && exec bash -c "$*"\n' > "$T/bin/ssh"; chmod +x "$T/bin/ssh"
-ask "$Q" --runner 'ssh box "$(printf "cd %q && bash -c %q" {root} {check})"' >/dev/null
+ask "$Q" --runner 'ssh runner.example.org "$(printf "cd %q && bash -c %q" {root} {check})"' >/dev/null
 echo new > "$Q/n.txt"
 expect "documented ssh template works"      "$(PATH="$T/bin:$PATH" CWD="$Q" run pre-tool "$(CWD="$Q" BASH_IN 'git push')")" ""
 [ "$(cat "$Q/out file" 2>/dev/null)" = "a b" ] && ok_ "ssh template: check ran in the repo" || bad "ssh template: check ran in the repo"
+
+# --- a passing check must cover the content that will be pushed ---
+# Change the input after reading it to simulate a concurrent edit without timing races.
+echo good > source.txt
+printf 'check: echo ran >> "%s/edits"; grep -qx good source.txt && echo bad > source.txt\n' "$T" > VERIFY.md
+trust
+expect "mid-check edit: original push denied" "$(run pre-tool "$(BASH_IN 'git push')")" '"permissionDecision": "deny"'
+expect "mid-check edit: changed content still blocked" "$(run pre-tool "$(BASH_IN 'gh pr create')")" '"permissionDecision": "deny"'
+expect "mid-check edit: changed input was retested" "$(wc -l < "$T/edits")" '^ *2$'
+
+# Generated output can settle after one write. Only the stable run can be reused.
+printf 'check: echo ran >> "%s/stable"; echo result > generated.txt\n' "$T" > VERIFY.md
+trust
+expect "generated output: stable retry passes" "$(run pre-tool "$(BASH_IN 'git push')")" ""
+expect "generated output: unchanged push reuses pass" "$(run pre-tool "$(BASH_IN 'git push')")" ""
+expect "generated output: exactly two checks" "$(wc -l < "$T/stable")" '^ *2$'
+
+SID=unstable
+printf 'check: echo changing >> generated.txt\nmax-stop-retries: 2\n' > VERIFY.md
+trust
+expect "continuous edits: stop blocks after bounded retry" "$(run stop "$(J)")" '"decision": "block".*changed during verification'
+expect "continuous edits: explain instability" "$(run stop "$(J)")" 'changed during verification'
+# The same session must eventually stop retrying, even if the check writes a log.
+expect "continuous edits: limit reached" "$(run stop "$(J)")" 'Finishing is allowed'
+before=$(wc -l < generated.txt)
+expect "continuous edits: exhausted stop stays quiet" "$(run stop "$(J)")" ""
+expect "continuous edits: no further checks" "$(wc -l < generated.txt)" "^ *$before$"
+expect "continuous edits: never approve new content" "$(run pre-tool "$(BASH_IN 'git push')")" 'deny.*changed during verification'
+printf 'check: echo resumed >> "%s/resumed"\n' "$T" > VERIFY.md
+trust
+expect "continuous edits: corrected check resumes" "$(run stop "$(J)")" ""
+expect "continuous edits: corrected check ran" "$(cat "$T/resumed")" '^resumed$'
+unset SID
+git checkout -q VERIFY.md
+rm source.txt generated.txt
+
+# Existing installs may have cached a false pass under the old format.
+printf 'check: false\n' > VERIFY.md
+trust
+git add -A
+printf '{"passed":["%s"]}\n' "$(git write-tree)" > "$(git rev-parse --absolute-git-dir)/north-group-verify/state.json"
+expect "legacy cached pass is ignored" "$(run pre-tool "$(BASH_IN 'git push')")" 'deny.*check fails'
+git reset -q HEAD -- .
+git checkout -q VERIFY.md
+
+printf 'check: echo "check: false" > VERIFY.md\n' > VERIFY.md
+trust
+expect "changed check command cannot reuse the old command" "$(run pre-tool "$(BASH_IN 'git push')")" 'deny.*changed during verification'
+git checkout -q VERIFY.md
 
 # --- never blocks when it shouldn't ---
 mv VERIFY.md /tmp/.v.$$; expect "repo without VERIFY.md is not gated" "$(echo z > z.txt; run stop "$(J)")" ""; mv /tmp/.v.$$ VERIFY.md; rm -f z.txt

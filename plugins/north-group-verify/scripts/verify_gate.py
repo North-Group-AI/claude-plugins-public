@@ -69,16 +69,19 @@ def state_dir(root):
     return path
 
 
+STATE_FILE = "state-v2.json"
+
+
 def load_state(root):
     try:
-        with open(os.path.join(state_dir(root), "state.json")) as f:
+        with open(os.path.join(state_dir(root), STATE_FILE)) as f:
             return json.load(f)
     except Exception:
         return {}
 
 
 def save_state(root, state):
-    path = os.path.join(state_dir(root), "state.json")
+    path = os.path.join(state_dir(root), STATE_FILE)
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
         json.dump(state, f, indent=1)
@@ -250,7 +253,7 @@ def read_config(root):
     return cfg
 
 
-def run_check(root, check, runner=None):
+def run_check(root, check, runner=None, timeout=CHECK_TIMEOUT):
     """Returns (ok, tail, seconds, unreachable)."""
     unreachable = False
     command = check
@@ -259,7 +262,7 @@ def run_check(root, check, runner=None):
         command = re.sub(r"\{(root|check)\}", lambda m: shlex.quote(values[m.group(1)]), runner)
     started = time.time()
     try:
-        out = subprocess.run(command, shell=True, cwd=root, capture_output=True, timeout=CHECK_TIMEOUT,
+        out = subprocess.run(command, shell=True, cwd=root, capture_output=True, timeout=timeout,
                              executable="/bin/bash")
         ok = out.returncode == 0
         unreachable = bool(runner) and out.returncode == 255  # ssh's own "couldn't connect" code
@@ -267,13 +270,13 @@ def run_check(root, check, runner=None):
     except subprocess.TimeoutExpired as e:
         ok = False
         text = ((e.stdout or b"") + (e.stderr or b"")).decode("utf-8", "replace")
-        text += f"\n[north-group-verify] the check ran longer than {CHECK_TIMEOUT}s and was stopped"
+        text += f"\n[north-group-verify] verification exceeded the {CHECK_TIMEOUT}s budget and was stopped"
     lines = text.rstrip().splitlines()[-TAIL_LINES:]
     tail = "\n".join(lines)[-TAIL_CHARS:]
     return ok, tail, round(time.time() - started, 1), unreachable
 
 
-def checked(root, state, check, fp, trigger):
+def checked(root, state, check, fp, trigger, stop_session=None):
     """Run the check unless this exact content already passed or failed. Returns (ok, tail, unreachable)."""
     if fp in state.get("passed", []):
         return True, "", False
@@ -281,16 +284,31 @@ def checked(root, state, check, fp, trigger):
     runner = runner_for(root)
     if failed.get("fp") == fp and failed.get("check") == check and failed.get("runner") == runner:
         return False, failed.get("tail", ""), False
-    ok, tail, secs, unreachable = run_check(root, check, runner)
-    if unreachable:  # the check never ran, so there is no result to remember
-        log(root, "runner-unreachable", trigger=trigger, seconds=secs)
-        return False, tail, True
-    after = fingerprint(root)  # files the check itself wrote shouldn't invalidate the result
+    # Allow one retry for generated files that settle after the first run.
+    deadline = time.monotonic() + CHECK_TIMEOUT
+    for attempt in range(2):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, "No time left to retest changed files. Retry verification.", False
+        ok, tail, secs, unreachable = run_check(root, check, runner, timeout=remaining)
+        if unreachable:
+            log(root, "runner-unreachable", trigger=trigger, seconds=secs)
+            return False, tail, True
+        after = fingerprint(root)
+        if after == fp:
+            break
+        log(root, "check-input-changed", trigger=trigger, seconds=secs)
+        if not ok or attempt or read_config(root)["check"] != check:
+            if stop_session is not None:
+                state.setdefault("unstable_stops", {})[stop_session] = [after, check, runner]
+            return False, ("Files changed during verification. No result was cached. "
+                           "Let edits finish and retry.\n" + tail), False
+        fp = after
     if ok:
-        state["passed"] = list(dict.fromkeys([after, fp] + state.get("passed", [])))[:6]
+        state["passed"] = list(dict.fromkeys([fp] + state.get("passed", [])))[:6]
         state.pop("failed", None)
     else:
-        state["failed"] = {"fp": after, "check": check, "runner": runner, "tail": tail}
+        state["failed"] = {"fp": fp, "check": check, "runner": runner, "tail": tail}
     log(root, "check-pass" if ok else "check-fail", trigger=trigger, seconds=secs,
         **({"runner": True} if runner else {}))
     return ok, tail, False
@@ -334,7 +352,7 @@ def session_start(data):
     if sid not in baselines:
         baselines[sid] = fingerprint(root)
         state.setdefault("dirty_at_start", {})[sid] = bool(git(root, "status", "--porcelain"))
-        for key in ("baseline", "dirty_at_start", "attempts"):
+        for key in ("baseline", "dirty_at_start", "attempts", "unstable_stops"):
             d = state.get(key, {})
             for k in list(d)[:-50]:
                 d.pop(k)
@@ -381,7 +399,11 @@ def stop(data):
         limit = 1
     if attempts.get(sid, 0) > limit and (state.get("failed") or {}).get("fp") == fp:
         return  # already reported this exact failure; don't rerun it on every later turn
-    ok, tail, unreachable = checked(root, state, cfg["check"], fp, "stop")
+    unstable = state.setdefault("unstable_stops", {})
+    previous = unstable.pop(sid, None)
+    if previous and attempts.get(sid, 0) > limit and previous == [fp, cfg["check"], runner_for(root)]:
+        return
+    ok, tail, unreachable = checked(root, state, cfg["check"], fp, "stop", stop_session=sid)
     if unreachable:
         emit({"systemMessage": (
             "north-group-verify: the runner could not reach its machine, so the check hasn't run. "
@@ -395,6 +417,11 @@ def stop(data):
     n = attempts.get(sid, 0) + 1
     attempts[sid] = n
     save_state(root, state)
+    if sid in unstable:
+        message = f"north-group-verify: {tail}\nCheck for generated files or concurrent edits."
+        if n <= limit:
+            emit({"decision": "block", "reason": message})
+        emit({"systemMessage": message + " Finishing is allowed. Push and PR checks remain active."})
     if n <= limit:
         emit({
             "decision": "block",
@@ -482,7 +509,7 @@ def pre_tool(data):
                 deny(
                     "north-group-verify: every commit message needs a `Verified:` line saying how this change "
                     "was checked, e.g.\n  Verified: npm run lint && npm run typecheck ✓; test:auth ✓; "
-                    "browser: /quotes desktop+phone ✓\nUse `Verified: none (<reason>)` for changes that need no check."
+                    "browser: /bookmarks desktop+phone ✓\nUse `Verified: none (<reason>)` for changes that need no check."
                 )
 
     if PUSH_RE.search(command) or PR_RE.search(command):
